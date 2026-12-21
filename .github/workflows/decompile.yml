@@ -1,0 +1,102 @@
+name: NexOS RE — decompile
+
+# Cross-repo CI: data + IPA ada di repo data privat; repo publik ini cuma
+# workflow. Hasil decompile di-push ke branch `out` repo data via DELIVER_KEY.
+# Log publik tidak membawa simbol/nama file privat — cukup satu baris tetap.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Commit SHA di repo data privat; kosong = branch default"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: re-decompile
+  cancel-in-progress: true
+
+jobs:
+  decompile:
+    name: Decompile (Ghidra headless)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out data repo (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: daffaroffi/nex-re
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
+          persist-credentials: false
+
+      - name: Set up Java 25 (untuk Ghidra 12.2)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Cache Ghidra
+        id: gh
+        uses: actions/cache@v4
+        with:
+          path: ghidra
+          key: ghidra-12.2-public
+
+      - name: Install Ghidra 12.2
+        if: steps.gh.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -sL -o ghidra.zip "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
+          unzip -q ghidra.zip -d ghidra_tmp
+          mv ghidra_tmp/ghidra_12.2_PUBLIC ghidra
+
+      # Output ke decompiled.txt (tidak stdout: log publik jangan sampai
+      # membawa simbol/offset privat). Nama IPA/app dideteksi otomatis.
+      - name: Run Ghidra headless (targeted disassemble + decompile)
+        run: |
+          set -euo pipefail
+          mkdir -p work/app
+          IPA="$(find . -maxdepth 2 -name '*.ipa' -not -path './ghidra/*' | head -n 1)"
+          test -n "$IPA"
+          unzip -q "$IPA" -d work/app
+          APP="$(find work/app/Payload -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP"
+          EXE="$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleExecutable"])' "$APP/Info.plist")"
+          test -x "$APP/$EXE"
+          ghidra/support/analyzeHeadless work/proj App \
+            -import "$APP/$EXE" -overwrite -noanalysis \
+            -scriptPath .github/ghidra-scripts \
+            -postScript Dec.java \
+            0x1005b1490 0x1005b16b0 0x1005b16f0 0x1005b21a0 0x1005b2a04 \
+            0x1005b3218 0x1005b3368 0x1005b43f8 0x1005b53d8 0x1005b6660 \
+            0x1005b6978 0x1005b7674 0x1005b7934 0x1005b824c 0x1005b88a4 \
+            > decompiled.txt 2>&1 || true
+          test -s decompiled.txt
+          echo "decompile done"
+
+      - name: Push decompiled text to data repo `out` branch
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch out "git@github.com:daffaroffi/nex-re.git" outwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:daffaroffi/nex-re.git" outwork || true; \
+                 if [ -d outwork ]; then cd outwork; git checkout --orphan out; git rm -rf -q .; cd ..; fi; }
+          cd outwork
+          git checkout out 2>/dev/null || git checkout -b out
+          mkdir -p decompiled
+          cp ../decompiled.txt "decompiled/run-${RUN_ID}.txt"
+          git config user.name "re-ci"
+          git config user.email "re-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: decompiled (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin out
