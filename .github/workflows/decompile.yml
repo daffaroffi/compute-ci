@@ -58,7 +58,7 @@ jobs:
       - name: Run Ghidra headless (targeted disassemble + decompile)
         run: |
           set -euo pipefail
-          mkdir -p work/app
+          mkdir -p work/proj work/app
           IPA="$(find . -maxdepth 2 -name '*.ipa' -not -path './ghidra/*' | head -n 1)"
           test -n "$IPA"
           unzip -q "$IPA" -d work/app
